@@ -1,7 +1,7 @@
 # Runtime dependencies (versions tested with uai_bridge on Python 3.12)
 fastapi==0.162.0
 uvicorn==0.54.0
-httpx==0.28.1
+httpx==0.29.0
 python-multipart==0.0.32
 tzdata==2026.6
 # MCP endpoint (BRIDGE_ENABLE_MCP=true); imported only when enabled
