@@ -119,7 +119,7 @@ class Settings:
     enable_mcp: bool = False                 # MCP endpoint at /mcp (needs the 'mcp' package)
     mcp_max_calls_per_day: int = 1000        # ask/web_research calls per u:ai client and day (0 = no cap)
     mcp_max_tokens: int = 16000              # default and upper bound for max_tokens of MCP tools
-    mcp_research_model: str = "sonar-pro"    # default model of the web_research tool
+    mcp_research_model: str = ""             # default model of web_research; empty = pick a sonar model u:ai lists
     mcp_allowed_origins: tuple[str, ...] = ()  # browser origins allowed to call /mcp (others: 403)
 
     @classmethod
@@ -173,7 +173,7 @@ class Settings:
             enable_mcp=_env_bool("BRIDGE_ENABLE_MCP"),
             mcp_max_calls_per_day=_env_num("BRIDGE_MCP_MAX_CALLS_PER_DAY", 1000, int),
             mcp_max_tokens=_env_num("BRIDGE_MCP_MAX_TOKENS", 16000, int),
-            mcp_research_model=_env("BRIDGE_MCP_RESEARCH_MODEL", default="sonar-pro") or "sonar-pro",
+            mcp_research_model=(_env("BRIDGE_MCP_RESEARCH_MODEL", default="") or "").strip(),
             mcp_allowed_origins=tuple(o.strip().rstrip("/") for o in
                                       (_env("BRIDGE_MCP_ALLOWED_ORIGINS", default="") or "").split(",")
                                       if o.strip()),
@@ -209,7 +209,7 @@ class Settings:
             raise RuntimeError("BRIDGE_MCP_MAX_CALLS_PER_DAY must be >= 0 (0 = no cap).")
         if self.mcp_max_tokens < 1:
             raise RuntimeError("BRIDGE_MCP_MAX_TOKENS must be >= 1.")
-        if not MODEL_NAME_RE.match(self.mcp_research_model):
+        if self.mcp_research_model and not LISTED_MODEL_RE.match(self.mcp_research_model):
             raise RuntimeError(f"BRIDGE_MCP_RESEARCH_MODEL is not a valid model name: {self.mcp_research_model!r}")
         for o in self.mcp_allowed_origins:
             if not re.match(r"^https?://[^/\s]+$", o):
@@ -578,18 +578,50 @@ class UaiClient:
 # Translation: OpenAI / Ollama  ->  u:ai
 # --------------------------------------------------------------------------- #
 MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,100}$")
+# u:ai's own names may carry a vendor prefix (perplexity/sonar); such names pass only when u:ai lists them
+LISTED_MODEL_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,60}(?:/[A-Za-z0-9._:\-]{1,60})?$")
 TAILORED_RE = re.compile(r"^tailored:([0-9a-fA-F\-]{36})(?:@([A-Za-z0-9._\-]{1,100}))?$")
 REASONING_RE = re.compile(r"^(o\d|gpt-5)", re.IGNORECASE)
 
 
-def resolve_model(name: Any, settings: Settings) -> tuple[str, str | None]:
+def is_web_search_model(name: str) -> bool:
+    """Perplexity sonar models, with or without a vendor prefix (sonar-pro, perplexity/sonar)."""
+    return name.rsplit("/", 1)[-1].lower().startswith("sonar")
+
+
+def pick_research_model(names: Any) -> str | None:
+    """Default for web_research: sonar-pro if u:ai lists it, else the first listed sonar model (sorted)."""
+    sonar = sorted(n for n in names if is_web_search_model(n))
+    pro = [n for n in sonar if n.rsplit("/", 1)[-1].lower() == "sonar-pro"]
+    return (pro or sonar or [None])[0]
+
+
+async def listed_model_names(fetch_models: Any, creds: Any) -> frozenset[str]:
+    """Model names from the (cached) u:ai model list; empty when the list can't be fetched."""
+    try:
+        return frozenset(str(m["modelName"]) for m in await fetch_models(creds) if m.get("modelName"))
+    except BridgeError:
+        return frozenset()
+
+
+async def listed_if_prefixed(fetch_models: Any, creds: Any, name: Any) -> frozenset[str]:
+    """The u:ai model names, fetched only when `name` has a vendor prefix (other names need no lookup)."""
+    if isinstance(name, str) and "/" in name:
+        return await listed_model_names(fetch_models, creds)
+    return frozenset()
+
+
+def resolve_model(name: Any, settings: Settings, listed: frozenset[str] = frozenset()) -> tuple[str, str | None]:
     """Return (u:ai model, tailoredAiId or None). Accepts 'gpt-4o', 'openai/gpt-4o',
-    'tailored:<uuid>' and 'tailored:<uuid>@<base-model>'."""
+    'tailored:<uuid>' and 'tailored:<uuid>@<base-model>'. A name that u:ai itself lists (`listed`), such as
+    'perplexity/sonar', is passed through unchanged; other names lose a client-side 'vendor/' prefix."""
     if name is None or name == "":
         name = settings.default_model
     if not isinstance(name, str):
         raise BridgeError(400, "'model' must be a string.", "invalid_request_error")
     name = name.strip()
+    if name in listed and LISTED_MODEL_RE.match(name):
+        return name, None
     if "/" in name:
         name = name.rsplit("/", 1)[-1]
     m = TAILORED_RE.match(name)
@@ -1284,7 +1316,7 @@ def mount_mcp(app: FastAPI, s: Settings, *, authenticate: Any, run_chat: Any, fe
     async def complete(creds: Creds, model_in: str | None, messages: list, max_tokens: int | None,
                        temperature: float | None = None, reasoning_effort: str | None = None) -> Any:
         try:
-            model, _ = resolve_model(model_in, s)
+            model, _ = resolve_model(model_in, s, await listed_if_prefixed(fetch_models, creds, model_in or s.default_model))
             params = translate_params(model, temperature=temperature,
                                       max_tokens=await token_limit(creds, model, max_tokens),
                                       reasoning_effort=reasoning_effort)
@@ -1339,18 +1371,23 @@ def mount_mcp(app: FastAPI, s: Settings, *, authenticate: Any, run_chat: Any, fe
 
     @server.tool(annotations=billed, description=(
         "Research a question on the web with a Perplexity sonar model on u:ai and return the answer with "
-        "its web sources (citations with URLs). sonar-pro is fast; sonar-deep-research is thorough but slow "
-        "and more expensive. Billed per call."))
+        "its web sources (citations with URLs). list_models shows which sonar models u:ai offers right now. "
+        "Billed per call."))
     async def web_research(
         query: Annotated[str, Field(description="The research question, with enough context.")],
         ctx: Context,
-        model: Annotated[str | None, Field(description="A sonar-* model, e.g. sonar-pro or "
-                                                       "sonar-deep-research; default: the bridge setting.")] = None,
+        model: Annotated[str | None, Field(description="A sonar model from list_models, e.g. perplexity/sonar; "
+                                                       "default: the bridge setting, else one u:ai lists.")] = None,
         max_tokens: Annotated[int | None, Field(description="Upper bound for the answer length in tokens.")] = None,
     ) -> mt.CallToolResult:
         creds = creds_of(ctx)
         m = (model or s.mcp_research_model).strip()
-        if not m.rsplit("/", 1)[-1].lower().startswith("sonar"):
+        if not m:
+            m = pick_research_model(await listed_model_names(fetch_models, creds)) or ""
+            if not m:
+                raise ToolError("u:ai lists no web-search (sonar) model right now; pass 'model' or set "
+                                "BRIDGE_MCP_RESEARCH_MODEL.")
+        if not is_web_search_model(m):
             raise ToolError("web_research needs a sonar-* model; use 'ask' for other models.")
         return await complete(creds, m, [{"role": "user", "content": check_text("query", query)}], max_tokens)
 
@@ -1364,7 +1401,7 @@ def mount_mcp(app: FastAPI, s: Settings, *, authenticate: Any, run_chat: Any, fe
         except BridgeError as e:
             raise ToolError(f"u:ai error ({e.status}): {e.message}") from None
         return structured({"currency": "USD", "default_model": s.default_model,
-                           "research_model": s.mcp_research_model,
+                           "research_model": s.mcp_research_model or pick_research_model(sheet),
                            "models": [{"name": k, **v} for k, v in sorted(sheet.items()) if k]})
 
     if usage is not None:
@@ -1499,7 +1536,8 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
     # ---- shared chat core --------------------------------------------------
     async def run_chat(creds: Creds, model_in: Any, messages: Any, params: dict, tools: Any = None,
                        tool_choice: Any = None, notes: list[str] | None = None) -> dict:
-        model, tailored_id = resolve_model(model_in, s)
+        model, tailored_id = resolve_model(model_in, s, await listed_if_prefixed(
+            fetch_models, creds, model_in or s.default_model))
         instruction, allowed = build_tool_instruction(tools, tool_choice)
         want_json = s.enforce_json and (params.get("responseFormat") or {}).get("type") == "json_object"
         if want_json and not allowed:
@@ -1675,7 +1713,8 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
         tools = body.get("tools")
         if not tools and isinstance(body.get("functions"), list):  # legacy function calling
             tools = [{"type": "function", "function": f} for f in body["functions"] if isinstance(f, dict)]
-        model, _ = resolve_model(body.get("model"), s)
+        model, _ = resolve_model(body.get("model"), s, await listed_if_prefixed(
+            fetch_models, creds, body.get("model") or s.default_model))
         notes: list[str] = []
         params = translate_params(
             model, temperature=body.get("temperature"),
@@ -1752,7 +1791,8 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
         opts = body.get("options") or {}
         if not isinstance(opts, dict):
             raise BridgeError(400, "'options' must be an object.", "invalid_request_error")
-        model, _ = resolve_model(body.get("model"), s)
+        model, _ = resolve_model(body.get("model"), s, await listed_if_prefixed(
+            fetch_models, creds, body.get("model") or s.default_model))
         fmt = body.get("format")
         params = translate_params(
             model, temperature=opts.get("temperature"), max_tokens=opts.get("num_predict"),

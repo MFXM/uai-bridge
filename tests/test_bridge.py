@@ -52,7 +52,9 @@ class Upstream:
                            {"cost": 0.01, "costType": "output_tokens"}]},
                 {"modelName": "sonar-pro", "contextWindow": 200000, "outputTokenLimit": 8000,
                  "costs": [{"cost": 0.003, "costType": "input_tokens"}, {"cost": 0.015, "costType": "output_tokens"},
-                           {"cost": 0.014, "costType": "per_request"}]}]})
+                           {"cost": 0.014, "costType": "per_request"}]},
+                {"modelName": "perplexity/sonar", "contextWindow": 128000, "outputTokenLimit": 8192,
+                 "costs": [{"cost": 0.00025, "costType": "input_tokens"}, {"cost": 0.0025, "costType": "output_tokens"}]}]})
         if p == "/api/v1/knowledge-base/" and req.method == "POST":
             return httpx.Response(201, json={"data": {"id": KB, "name": body["name"], "state": "created"}})
         if p == f"/api/v1/knowledge-base/{KB}/files":
@@ -928,3 +930,30 @@ def test_mcp_settings_are_validated():
                 dict(mcp_allowed_origins=("example.org",))):
         with pytest.raises(RuntimeError):
             b.Settings(**base, **bad).validate()
+
+
+# ---------------------------------------------------------------- vendor-prefixed u:ai model names
+def test_listed_vendor_model_names_pass_through():
+    c, up = make()
+    assert chat(c, model="perplexity/sonar").status_code == 200
+    assert chat(c, model="openai/gpt-4o-mini").status_code == 200
+    assert chat(c, model="perplexity/not-listed").status_code == 200   # not listed: prefix stripped as before
+    p = up.chat_payloads()
+    assert p[0]["model"] == "perplexity/sonar"
+    assert p[1]["model"] == "gpt-4o-mini"
+    assert p[2]["model"] == "not-listed"
+
+
+def test_pick_research_model():
+    from uai_bridge import pick_research_model
+    assert pick_research_model(["gpt-4o", "sonar-pro", "perplexity/sonar"]) == "sonar-pro"
+    assert pick_research_model(["gpt-4o", "perplexity/sonar"]) == "perplexity/sonar"
+    assert pick_research_model(["gpt-4o"]) is None
+
+
+def test_mcp_web_research_with_vendor_prefixed_default():
+    client, up = mcp_make(mcp_research_model="perplexity/sonar")
+    with client:
+        res = call_tool(client, "web_research", {"query": "What is new?"})
+        assert res["isError"] is False
+        assert up.chat_payloads()[-1]["model"] == "perplexity/sonar"

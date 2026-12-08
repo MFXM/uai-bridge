@@ -2,6 +2,15 @@
 
 All notable changes are documented here. This project uses [Semantic Versioning](https://semver.org/).
 
+## 1.2.3 (2026-12-08)
+**Fixed**
+- Model names that u:ai itself lists with a vendor prefix (currently `perplexity/sonar`) were cut to
+  `sonar` (the `vendor/` prefix is stripped for clients that send `openai/gpt-4o`) and failed upstream.
+  A name that appears in u:ai's model list now passes through unchanged; other names behave as before.
+- `web_research` (MCP) defaulted to `sonar-pro`, which u:ai no longer offers. With
+  `BRIDGE_MCP_RESEARCH_MODEL` unset, it now uses `sonar-pro` if listed, else the first sonar model u:ai
+  lists. `BRIDGE_MCP_RESEARCH_MODEL` accepts names with a vendor prefix.
+
 ## 1.2.2 (2026-11-12)
 **Fixed**
 - Emulated tool calls: a model that wrote its call and then *invented* the tool result (`### TOOL RESULT …`)

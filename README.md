@@ -470,7 +470,7 @@ All settings are environment variables; see `.env.example` for a commented templ
 | `BRIDGE_ENABLE_MCP` | `false` | MCP endpoint at `/mcp` |
 | `BRIDGE_MCP_MAX_CALLS_PER_DAY` | `1000` | billed MCP tool calls (`ask`, `web_research`) per u:ai client and day (0 = no cap) |
 | `BRIDGE_MCP_MAX_TOKENS` | `16000` | default and maximum `max_tokens` of MCP tool calls (capped further at the model's output limit) |
-| `BRIDGE_MCP_RESEARCH_MODEL` | `sonar-pro` | default model of the `web_research` tool |
+| `BRIDGE_MCP_RESEARCH_MODEL` | (unset) | default model of the `web_research` tool; unset = `sonar-pro` if u:ai lists it, else the first sonar model it lists (e.g. `perplexity/sonar`) |
 | `BRIDGE_MCP_ALLOWED_ORIGINS` | – | comma-separated browser origins allowed to call `/mcp` (e.g. `https://chat.example.org`); requests with any other `Origin` get 403 |
 | `BRIDGE_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, … |
 
