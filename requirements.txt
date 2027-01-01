@@ -5,4 +5,4 @@ httpx==0.28.1
 python-multipart==0.0.32
 tzdata==2026.6
 # MCP endpoint (BRIDGE_ENABLE_MCP=true); imported only when enabled
-mcp==2.3.0
+mcp==2.4.1
